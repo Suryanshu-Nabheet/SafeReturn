@@ -19,10 +19,11 @@ import {
   type LocationPoint,
   type WardCategory,
   type WardLiveStatus,
+  type WardProfile,
 } from '@safereturn/shared';
-import { apiClient } from '../api/client';
 import { LiveWardMap } from '../components/LiveWardMap';
 import { TelemetryCharts } from '../components/TelemetryCharts';
+import { UpdateBanner } from '../components/UpdateBanner';
 import {
   Badge,
   Button,
@@ -33,25 +34,50 @@ import {
   ScreenShell,
   Separator,
 } from '../components/ui';
-import { clearSession } from '../storage/session';
+import {
+  generatePairingCode,
+  publishEncryptedEvent,
+  subscribeWardChannel,
+  type RelayEventDelivery,
+} from '../services/relay';
+import {
+  createLocalSafeZone,
+  createLocalWard,
+  deleteLocalSafeZone,
+  deleteLocalWard,
+  getLocalLocationHistory,
+  ingestWardTelemetryBatch,
+  insertLocalAlert,
+  listActiveLocalAlerts,
+  listLocalWardsWithStatus,
+  markLocalWardPaired,
+  markRelaySeenIfNew,
+  updateLocalAlertStatus,
+  upsertLocalDeviceContext,
+} from '../storage/localStore';
+import { clearSession, getSessionMeta, saveSessionMeta } from '../storage/session';
 import { colors } from '../theme';
 
 interface Props {
-  onLogout: () => void;
+  onSwitchRole: () => void;
 }
 
 type WardTab = 'map' | 'context' | 'zones';
 
-export function GuardianDashboardScreen({ onLogout }: Props) {
+export function GuardianDashboardScreen({ onSwitchRole }: Props) {
   const [wards, setWards] = useState<WardLiveStatus[]>([]);
   const [alerts, setAlerts] = useState<AlertEvent[]>([]);
   const [selectedWardId, setSelectedWardId] = useState<string | null>(null);
   const [breadcrumbs, setBreadcrumbs] = useState<LocationPoint[]>([]);
-  const [deviceContext, setDeviceContext] = useState<DeviceContextSnapshot | null>(null);
-  const [activeTab, setActiveTab] = useState<WardTab>('map');
-  const [wsConnected, setWsConnected] = useState(false);
+  const [liveCount, setLiveCount] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [showAddWard, setShowAddWard] = useState(false);
+  const [activeTab, setActiveTab] = useState<WardTab>('map');
+
+  // Local guardian contact info (stored only on this device, zero server login)
+  const [guardianName, setGuardianName] = useState('Guardian');
+  const [guardianPhone, setGuardianPhone] = useState('');
+  const [showGuardianProfile, setShowGuardianProfile] = useState(false);
 
   // Add Ward form
   const [fullName, setFullName] = useState('');
@@ -69,97 +95,166 @@ export function GuardianDashboardScreen({ onLogout }: Props) {
   const [zoneName, setZoneName] = useState('');
   const [zoneRadius, setZoneRadius] = useState('200');
 
-  const loadData = useCallback(async () => {
-    try {
-      const [wRes, aRes] = await Promise.all([apiClient.listWards(), apiClient.listAlerts()]);
-      setWards(wRes.wards);
-      setAlerts(aRes.alerts);
-      setSelectedWardId((curr) => {
-        if (curr && wRes.wards.some((w) => w.ward.id === curr)) return curr;
-        return wRes.wards[0]?.ward.id ?? null;
-      });
-    } catch (err) {
-      Alert.alert('Unable to refresh', err instanceof Error ? err.message : 'Network error');
+  const loadLocalState = useCallback(async () => {
+    const [session, wardStatuses, activeAlerts] = await Promise.all([
+      getSessionMeta(),
+      listLocalWardsWithStatus(),
+      listActiveLocalAlerts(),
+    ]);
+
+    if (session?.guardianProfile) {
+      setGuardianName(session.guardianProfile.name);
+      setGuardianPhone(session.guardianProfile.phone);
     }
+
+    setWards(wardStatuses);
+    setAlerts(activeAlerts);
+    setSelectedWardId((curr) => {
+      if (curr && wardStatuses.some((w) => w.ward.id === curr)) return curr;
+      return wardStatuses[0]?.ward.id ?? null;
+    });
   }, []);
 
-  const loadWardDetails = useCallback(async (wardId: string) => {
-    const [histRes, ctxRes] = await Promise.all([
-      apiClient.getWardHistory(wardId, 24).catch(() => ({ locations: [] as LocationPoint[] })),
-      apiClient.getDeviceContext(wardId).catch(() => ({ context: null })),
-    ]);
-    setBreadcrumbs(histRes.locations);
-    setDeviceContext(ctxRes.context);
-  }, []);
+  const handleDelivery = useCallback(
+    async (ward: WardProfile, delivery: RelayEventDelivery) => {
+      const isNew = await markRelaySeenIfNew(delivery.relayId);
+      if (!isNew) return;
+
+      const env = delivery.envelope;
+      if (env.kind === 'PAIR_ACK') {
+        await markLocalWardPaired(ward.id, env.deviceId, env.deviceModel);
+        await publishEncryptedEvent(ward.pairingCode!, {
+          kind: 'CONFIG_SYNC',
+          wardName: ward.fullName,
+          homeAddress: ward.homeAddress,
+          homeLatitude: ward.homeLatitude,
+          homeLongitude: ward.homeLongitude,
+          guardianName,
+          guardianPhone,
+          safeZones: [],
+          sentAt: new Date().toISOString(),
+        }).catch(() => {});
+      } else if (env.kind === 'TELEMETRY_BATCH') {
+        await ingestWardTelemetryBatch(ward, env.points);
+      } else if (env.kind === 'SOS') {
+        await insertLocalAlert({
+          wardId: ward.id,
+          type: 'SOS',
+          severity: 'critical',
+          title: `SOS: ${ward.fullName} needs help`,
+          message: env.message,
+          latitude: env.latitude,
+          longitude: env.longitude,
+          batteryLevel: env.batteryLevel,
+          createdAt: env.sentAt,
+        });
+      } else if (env.kind === 'TAMPER') {
+        await insertLocalAlert({
+          wardId: ward.id,
+          type: env.tamperType,
+          severity: env.tamperType === 'LOW_BATTERY_DYING_WISH' ? 'critical' : 'high',
+          title: `${ward.fullName}: ${env.tamperType.replace(/_/g, ' ').toLowerCase()}`,
+          message: env.details,
+          latitude: env.latitude,
+          longitude: env.longitude,
+          batteryLevel: env.batteryLevel,
+          createdAt: env.sentAt,
+        });
+      } else if (env.kind === 'DEVICE_CONTEXT') {
+        await upsertLocalDeviceContext(ward.id, env.context);
+      }
+
+      await loadLocalState();
+      if (selectedWardId === ward.id) {
+        const hist = await getLocalLocationHistory(ward.id, 24);
+        setBreadcrumbs(hist);
+      }
+    },
+    [guardianName, guardianPhone, loadLocalState, selectedWardId]
+  );
 
   useEffect(() => {
-    loadData();
-    let cleanup: (() => void) | undefined;
+    loadLocalState();
+  }, [loadLocalState]);
 
-    apiClient
-      .connectGuardianWebSocket(
-        (evt) => {
-          if (evt.type === 'LOCATION_UPDATE') {
-            setWards((prev) =>
-              prev.map((item) =>
-                item.ward.id === evt.wardId
-                  ? { ...item, latestLocation: evt.location }
-                  : item
-              )
-            );
-            setSelectedWardId((curr) => {
-              if (curr === evt.wardId) {
-                setBreadcrumbs((prev) => [evt.location, ...prev].slice(0, 24));
-              }
-              return curr;
+  // Subscribe to encrypted relay channels for all local wards
+  const wardChannelKey = wards.map((w) => `${w.ward.id}:${w.ward.pairingCode}`).join('|');
+
+  useEffect(() => {
+    if (wards.length === 0) {
+      setLiveCount(0);
+      return;
+    }
+
+    const activeStatus = new Map<string, boolean>();
+    const unsubs = wards
+      .filter((item) => Boolean(item.ward.pairingCode))
+      .map((item) =>
+        subscribeWardChannel(
+          item.ward.pairingCode!,
+          (delivery) => {
+            handleDelivery(item.ward, delivery).catch(() => {});
+          },
+          (connected) => {
+            activeStatus.set(item.ward.id, connected);
+            let cnt = 0;
+            activeStatus.forEach((v) => {
+              if (v) cnt++;
             });
-          } else if (evt.type === 'DEVICE_CONTEXT_UPDATE') {
-            setWards((prev) =>
-              prev.map((item) =>
-                item.ward.id === evt.wardId ? { ...item, latestContext: evt.context } : item
-              )
-            );
-            setSelectedWardId((curr) => {
-              if (curr === evt.wardId) {
-                setDeviceContext(evt.context);
-              }
-              return curr;
-            });
-          } else if (evt.type === 'ALERT_CREATED') {
-            setAlerts((prev) => [evt.alert, ...prev]);
-          } else if (evt.type === 'ALERT_UPDATED') {
-            setAlerts((prev) =>
-              prev
-                .map((a) => (a.id === evt.alert.id ? evt.alert : a))
-                .filter((a) => a.status !== 'resolved')
-            );
-          } else if (evt.type === 'WARD_PAIRED') {
-            loadData();
+            setLiveCount(cnt);
           }
-        },
-        setWsConnected
-      )
-      .then((fn) => {
-        cleanup = fn;
-      });
+        )
+      );
 
-    return () => cleanup?.();
-  }, [loadData]);
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [wardChannelKey, handleDelivery]);
 
   useEffect(() => {
     if (selectedWardId) {
-      loadWardDetails(selectedWardId);
+      getLocalLocationHistory(selectedWardId, 24).then(setBreadcrumbs);
     } else {
       setBreadcrumbs([]);
-      setDeviceContext(null);
     }
-  }, [selectedWardId, loadWardDetails]);
+  }, [selectedWardId]);
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await loadData();
-    if (selectedWardId) await loadWardDetails(selectedWardId);
+    await loadLocalState();
+    if (selectedWardId) {
+      setBreadcrumbs(await getLocalLocationHistory(selectedWardId, 24));
+    }
     setRefreshing(false);
+  };
+
+  const handleSaveGuardianProfile = async () => {
+    const cleanName = guardianName.trim() || 'Guardian';
+    const cleanPhone = guardianPhone.trim();
+    await saveSessionMeta({
+      role: 'guardian',
+      guardianProfile: { name: cleanName, phone: cleanPhone },
+    });
+    setGuardianName(cleanName);
+    setGuardianPhone(cleanPhone);
+    setShowGuardianProfile(false);
+
+    // Push updated guardian phone/name to all paired wards
+    for (const w of wards) {
+      if (w.ward.pairingCode) {
+        publishEncryptedEvent(w.ward.pairingCode, {
+          kind: 'CONFIG_SYNC',
+          wardName: w.ward.fullName,
+          homeAddress: w.ward.homeAddress,
+          homeLatitude: w.ward.homeLatitude,
+          homeLongitude: w.ward.homeLongitude,
+          guardianName: cleanName,
+          guardianPhone: cleanPhone,
+          safeZones: w.safeZones,
+          sentAt: new Date().toISOString(),
+        }).catch(() => {});
+      }
+    }
   };
 
   const handleUseCurrentHome = async () => {
@@ -178,66 +273,88 @@ export function GuardianDashboardScreen({ onLogout }: Props) {
       Alert.alert('Missing details', 'Enter name and phone number.');
       return;
     }
-    try {
-      const res = await apiClient.createWard({
-        fullName: fullName.trim(),
-        category,
-        age: age ? Number(age) : null,
-        phone: phone.trim(),
-        bloodGroup: bloodGroup.trim() || null,
-        medicalNotes: medicalNotes.trim() || null,
-        manualImei: manualImei.trim() || null,
-        homeAddress: homeAddress.trim() || null,
-        homeLatitude: homeLat,
-        homeLongitude: homeLon,
-      });
-      setShowAddWard(false);
-      setFullName('');
-      setAge('');
-      setPhone('');
-      setBloodGroup('');
-      setMedicalNotes('');
-      setManualImei('');
-      setHomeAddress('');
-      setHomeLat(null);
-      setHomeLon(null);
-      setSelectedWardId(res.ward.id);
-      await loadData();
-      Alert.alert(
-        'Ward added',
-        `Pairing code: ${res.ward.pairingCode}\nEnter this 6-digit code on ${res.ward.fullName}'s device.`
-      );
-    } catch (err) {
-      Alert.alert('Error', err instanceof Error ? err.message : 'Failed to create ward');
-    }
+    const pairingCode = generatePairingCode();
+    const ward = await createLocalWard({
+      fullName: fullName.trim(),
+      category,
+      age: age ? Number(age) : null,
+      phone: phone.trim(),
+      bloodGroup: bloodGroup.trim() || null,
+      medicalNotes: medicalNotes.trim() || null,
+      manualImei: manualImei.trim() || null,
+      homeAddress: homeAddress.trim() || null,
+      homeLatitude: homeLat,
+      homeLongitude: homeLon,
+      pairingCode,
+    });
+
+    await publishEncryptedEvent(pairingCode, {
+      kind: 'CONFIG_SYNC',
+      wardName: ward.fullName,
+      homeAddress: ward.homeAddress,
+      homeLatitude: ward.homeLatitude,
+      homeLongitude: ward.homeLongitude,
+      guardianName,
+      guardianPhone,
+      safeZones: [],
+      sentAt: new Date().toISOString(),
+    }).catch(() => {});
+
+    setShowAddWard(false);
+    setFullName('');
+    setAge('');
+    setPhone('');
+    setBloodGroup('');
+    setMedicalNotes('');
+    setManualImei('');
+    setHomeAddress('');
+    setHomeLat(null);
+    setHomeLon(null);
+    setSelectedWardId(ward.id);
+    await loadLocalState();
   };
 
   const selectedStatus = wards.find((w) => w.ward.id === selectedWardId) ?? wards[0] ?? null;
 
+  const handleShareInvite = async (ward: WardProfile) => {
+    const link = `safereturn://pair?code=${encodeURIComponent(ward.pairingCode ?? '')}`;
+    await Share.share({
+      title: `Pair ${ward.fullName} with SafeReturn`,
+      message: `Open SafeReturn on ${ward.fullName}'s phone, choose "Protected device", and enter this code:\n\n${ward.pairingCode}\n\nOr tap this link if installed: ${link}`,
+    });
+  };
+
   const handleOpenInMaps = async (lat: number, lon: number) => {
-    const url = `https://www.google.com/maps/search/?api=1&query=${lat},${lon}`;
-    await Linking.openURL(url);
+    await Linking.openURL(`https://www.google.com/maps/search/?api=1&query=${lat},${lon}`);
   };
 
-  const handleSharePoliceLink = async (wardId: string, name: string) => {
-    try {
-      const res = await apiClient.createEmergencyShareLink(wardId, 24);
-      await Share.share({
-        title: `SafeReturn Emergency Link — ${name}`,
-        message: `Live emergency tracking link for ${name} (valid 24h): ${res.fullShareUrl}`,
-      });
-    } catch (err) {
-      Alert.alert('Share failed', err instanceof Error ? err.message : 'Could not create link');
-    }
-  };
+  const handleSharePoliceSummary = async (status: WardLiveStatus) => {
+    const loc = status.latestLocation;
+    const maps = loc
+      ? `https://www.google.com/maps/search/?api=1&query=${loc.latitude},${loc.longitude}`
+      : 'No GPS coordinates yet';
+    const lines = [
+      `SAFERETURN EMERGENCY SUMMARY`,
+      `Name: ${status.ward.fullName}${status.ward.age ? ` (Age ${status.ward.age})` : ''}`,
+      `Phone: ${status.ward.phone}`,
+      status.ward.bloodGroup ? `Blood Group: ${status.ward.bloodGroup}` : null,
+      status.ward.medicalNotes ? `Notes: ${status.ward.medicalNotes}` : null,
+      status.ward.manualImei ? `Device IMEI/Serial: ${status.ward.manualImei}` : null,
+      status.ward.homeAddress ? `Home Address: ${status.ward.homeAddress}` : null,
+      loc
+        ? `Last Location: ${loc.latitude.toFixed(6)}, ${loc.longitude.toFixed(6)} (${new Date(loc.recordedAt).toLocaleString()})`
+        : null,
+      loc?.batteryLevel !== null && loc?.batteryLevel !== undefined
+        ? `Battery: ${Math.round(loc.batteryLevel)}%`
+        : null,
+      `Google Maps: ${maps}`,
+      guardianPhone ? `Guardian Contact: ${guardianName} (${guardianPhone})` : null,
+    ].filter(Boolean);
 
-  const handleRegenerateCode = async (wardId: string) => {
-    try {
-      await apiClient.regeneratePairingCode(wardId);
-      await loadData();
-    } catch (err) {
-      Alert.alert('Error', err instanceof Error ? err.message : 'Could not regenerate code');
-    }
+    await Share.share({
+      title: `Emergency Info — ${status.ward.fullName}`,
+      message: lines.join('\n'),
+    });
   };
 
   const handleCreateSafeZone = async () => {
@@ -248,31 +365,44 @@ export function GuardianDashboardScreen({ onLogout }: Props) {
       Alert.alert('No location yet', 'Wait for a GPS ping or set home coordinates first.');
       return;
     }
-    try {
-      await apiClient.createSafeZone({
-        wardId: selectedStatus.ward.id,
-        name: zoneName.trim() || 'Safe Zone',
-        latitude: lat,
-        longitude: lon,
-        radiusMeters: Math.max(50, Number(zoneRadius) || 200),
-        notifyOnExit: true,
-        notifyOnEnter: false,
-      });
-      setZoneName('');
-      await loadData();
-    } catch (err) {
-      Alert.alert('Error', err instanceof Error ? err.message : 'Could not create Safe Zone');
-    }
+    await createLocalSafeZone({
+      wardId: selectedStatus.ward.id,
+      name: zoneName.trim() || 'Safe Zone',
+      latitude: lat,
+      longitude: lon,
+      radiusMeters: Math.max(50, Number(zoneRadius) || 200),
+      notifyOnExit: true,
+      notifyOnEnter: false,
+    });
+    setZoneName('');
+    await loadLocalState();
   };
 
-  const handleAlertAction = async (alertId: string, status: 'acknowledged' | 'resolved') => {
-    await apiClient.updateAlertStatus(alertId, status);
-    await loadData();
+  const handleDeleteWard = (ward: WardProfile) => {
+    Alert.alert(`Remove ${ward.fullName}?`, 'This deletes local tracking history on this phone.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Remove',
+        style: 'destructive',
+        onPress: async () => {
+          await deleteLocalWard(ward.id);
+          await loadLocalState();
+        },
+      },
+    ]);
   };
 
-  const handleLogout = async () => {
-    await clearSession();
-    onLogout();
+  const handleSwitchRole = () => {
+    Alert.alert('Switch device role?', 'Return to the Welcome screen.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Continue',
+        onPress: async () => {
+          await clearSession();
+          onSwitchRole();
+        },
+      },
+    ]);
   };
 
   const latest = selectedStatus?.latestLocation ?? null;
@@ -292,15 +422,28 @@ export function GuardianDashboardScreen({ onLogout }: Props) {
         )
       : '—';
 
-  const currentCtx = deviceContext ?? selectedStatus?.latestContext ?? null;
+  const currentCtx: DeviceContextSnapshot | null = selectedStatus?.latestContext ?? null;
 
   return (
     <View style={styles.root}>
       <PageHeader
         title="Family"
-        subtitle={wsConnected ? 'Live telemetry connected' : 'Reconnecting'}
+        subtitle={
+          wards.length === 0
+            ? 'Encrypted · Local only'
+            : liveCount > 0
+              ? `Live encrypted relay (${liveCount} active)`
+              : 'Connecting relay...'
+        }
         right={
           <View style={styles.headerActions}>
+            <TouchableOpacity
+              onPress={() => setShowGuardianProfile((v) => !v)}
+              style={styles.iconBtn}
+              accessibilityLabel="Guardian contact"
+            >
+              <Icon name="user" size={18} color={colors.textSecondary} />
+            </TouchableOpacity>
             <Button
               label={showAddWard ? 'Cancel' : 'Add'}
               icon={showAddWard ? undefined : 'plus'}
@@ -309,9 +452,9 @@ export function GuardianDashboardScreen({ onLogout }: Props) {
               onPress={() => setShowAddWard((v) => !v)}
             />
             <TouchableOpacity
-              onPress={handleLogout}
+              onPress={handleSwitchRole}
               style={styles.iconBtn}
-              accessibilityLabel="Sign out"
+              accessibilityLabel="Switch role"
             >
               <Icon name="log-out" size={18} color={colors.muted} />
             </TouchableOpacity>
@@ -322,6 +465,28 @@ export function GuardianDashboardScreen({ onLogout }: Props) {
       <ScreenShell
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
       >
+        <UpdateBanner />
+
+        {showGuardianProfile && (
+          <Card>
+            <Text style={styles.cardTitle}>Your contact info (for ward’s Call button)</Text>
+            <InputField
+              label="Your name"
+              value={guardianName}
+              onChangeText={setGuardianName}
+              placeholder="Priya Sharma"
+            />
+            <InputField
+              label="Your phone number"
+              value={guardianPhone}
+              onChangeText={setGuardianPhone}
+              keyboardType="phone-pad"
+              placeholder="+91 98765 43210"
+            />
+            <Button label="Save contact" onPress={handleSaveGuardianProfile} />
+          </Card>
+        )}
+
         {showAddWard && (
           <Card>
             <Text style={styles.cardTitle}>Add family member</Text>
@@ -399,7 +564,7 @@ export function GuardianDashboardScreen({ onLogout }: Props) {
               variant="outline"
               onPress={handleUseCurrentHome}
             />
-            <Button label="Save & get pairing code" size="lg" onPress={handleCreateWard} />
+            <Button label="Save & generate invite code" size="lg" onPress={handleCreateWard} />
           </Card>
         )}
 
@@ -425,14 +590,20 @@ export function GuardianDashboardScreen({ onLogout }: Props) {
                       label="Acknowledge"
                       variant="secondary"
                       size="sm"
-                      onPress={() => handleAlertAction(alert.id, 'acknowledged')}
+                      onPress={async () => {
+                        await updateLocalAlertStatus(alert.id, 'acknowledged');
+                        loadLocalState();
+                      }}
                     />
                   )}
                   <Button
                     label="Resolve"
                     variant="outline"
                     size="sm"
-                    onPress={() => handleAlertAction(alert.id, 'resolved')}
+                    onPress={async () => {
+                      await updateLocalAlertStatus(alert.id, 'resolved');
+                      loadLocalState();
+                    }}
                   />
                 </View>
               </Card>
@@ -475,21 +646,24 @@ export function GuardianDashboardScreen({ onLogout }: Props) {
               </View>
               <Badge
                 label={
-                  selectedStatus.ward.pairingCode
-                    ? 'Pending pairing'
-                    : selectedStatus.ward.deviceModel ?? 'Paired'
+                  selectedStatus.ward.pairedAt
+                    ? selectedStatus.ward.deviceModel ?? 'Paired'
+                    : 'Waiting pair'
                 }
-                variant={selectedStatus.ward.pairingCode ? 'warning' : 'success'}
+                variant={selectedStatus.ward.pairedAt ? 'success' : 'warning'}
               />
             </View>
 
-            {selectedStatus.ward.pairingCode && (
+            {!selectedStatus.ward.pairedAt && selectedStatus.ward.pairingCode && (
               <View style={styles.pairingBox}>
-                <Text style={styles.pairingLabel}>Pairing code</Text>
+                <Text style={styles.pairingLabel}>Invite code</Text>
                 <Text style={styles.pairingCode}>{selectedStatus.ward.pairingCode}</Text>
-                <TouchableOpacity onPress={() => handleRegenerateCode(selectedStatus.ward.id)}>
-                  <Text style={styles.linkText}>Generate new code</Text>
-                </TouchableOpacity>
+                <Button
+                  label="Share invite"
+                  icon="share-2"
+                  size="sm"
+                  onPress={() => handleShareInvite(selectedStatus.ward)}
+                />
               </View>
             )}
 
@@ -564,11 +738,9 @@ export function GuardianDashboardScreen({ onLogout }: Props) {
                   )}
                   <View style={styles.flex}>
                     <Button
-                      label="Share police link"
+                      label="Share emergency info"
                       icon="share-2"
-                      onPress={() =>
-                        handleSharePoliceLink(selectedStatus.ward.id, selectedStatus.ward.fullName)
-                      }
+                      onPress={() => handleSharePoliceSummary(selectedStatus)}
                     />
                   </View>
                 </View>
@@ -616,7 +788,7 @@ export function GuardianDashboardScreen({ onLogout }: Props) {
                         <Text style={styles.muted}>
                           {currentCtx.callLogSupported
                             ? 'No recent calls recorded.'
-                            : 'System call history is restricted by iOS / Expo Go. SafeReturn in-app calls still appear here.'}
+                            : 'System call history requires Call Log permission on Android (restricted on iOS). In-app calls appear here.'}
                         </Text>
                       )}
                     </View>
@@ -641,7 +813,7 @@ export function GuardianDashboardScreen({ onLogout }: Props) {
                         <Text style={styles.muted}>
                           {currentCtx.usageStatsSupported
                             ? 'No recent app activity recorded.'
-                            : 'System active-app telemetry requires an Android Development Build with Usage Access granted.'}
+                            : 'Active-app history requires Usage Access permission in Android Settings (restricted on iOS).'}
                         </Text>
                       )}
                     </View>
@@ -690,8 +862,8 @@ export function GuardianDashboardScreen({ onLogout }: Props) {
                     </Text>
                     <TouchableOpacity
                       onPress={async () => {
-                        await apiClient.deleteSafeZone(z.id);
-                        loadData();
+                        await deleteLocalSafeZone(z.id);
+                        loadLocalState();
                       }}
                       hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                     >
@@ -745,13 +917,31 @@ export function GuardianDashboardScreen({ onLogout }: Props) {
                     </View>
                   </>
                 )}
+
+                <Separator />
+                <Button
+                  label={`Share invite (${selectedStatus.ward.pairingCode})`}
+                  icon="share-2"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => handleShareInvite(selectedStatus.ward)}
+                />
+                <Button
+                  label="Remove family member"
+                  variant="ghost"
+                  size="sm"
+                  onPress={() => handleDeleteWard(selectedStatus.ward)}
+                />
               </View>
             )}
           </Card>
         ) : (
           <Card>
             <Text style={styles.wardName}>No family members yet</Text>
-            <Text style={styles.muted}>Add a ward to generate a pairing code.</Text>
+            <Text style={styles.muted}>
+              Add an elder or child to generate a private invite code. Everything is stored locally
+              on your device.
+            </Text>
             <Button label="Add family member" onPress={() => setShowAddWard(true)} />
           </Card>
         )}
@@ -885,7 +1075,7 @@ const styles = StyleSheet.create({
     padding: 14,
     borderRadius: 10,
     alignItems: 'center',
-    gap: 4,
+    gap: 8,
   },
   pairingLabel: {
     color: colors.primaryDark,
@@ -894,15 +1084,9 @@ const styles = StyleSheet.create({
   },
   pairingCode: {
     color: colors.primary,
-    fontSize: 28,
+    fontSize: 22,
     fontWeight: '700',
-    letterSpacing: 6,
-  },
-  linkText: {
-    color: colors.primary,
-    fontSize: 13,
-    fontWeight: '600',
-    marginTop: 2,
+    letterSpacing: 3,
   },
   segmented: {
     flexDirection: 'row',

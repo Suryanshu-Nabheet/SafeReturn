@@ -5,8 +5,7 @@ import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
 import NetInfo from '@react-native-community/netinfo';
 import { AppState, NativeModules, Platform } from 'react-native';
-import type { ActiveAppEntry, CallLogEntry } from '@safereturn/shared';
-import { apiClient } from '../api/client';
+import type { ActiveAppEntry, CallLogEntry, DeviceContextSnapshot } from '@safereturn/shared';
 import {
   enqueueLocationPoint,
   getQueuedCount,
@@ -14,8 +13,9 @@ import {
   removeQueuedPoints,
   type QueuedLocationInput,
 } from '../storage/offlineQueue';
-import { getSessionMeta } from '../storage/session';
+import { getSessionMeta, updateWardConfig } from '../storage/session';
 import { inspectPermissionHealth } from './permissions';
+import { publishEncryptedEvent, subscribeWardChannel } from './relay';
 
 export const BACKGROUND_LOCATION_TASK = 'SAFERETURN_BACKGROUND_LOCATION_TASK';
 const IN_APP_CALLS_KEY = 'safereturn_in_app_calls';
@@ -23,6 +23,7 @@ const IN_APP_CALLS_KEY = 'safereturn_in_app_calls';
 let batterySubscription: Battery.Subscription | null = null;
 let foregroundLocationSub: Location.LocationSubscription | null = null;
 let netInfoUnsubscribe: (() => void) | null = null;
+let configSyncUnsubscribe: (() => void) | null = null;
 let lastDyingWishSentAt = 0;
 let lastGpsAlertSentAt = 0;
 
@@ -47,13 +48,13 @@ export async function recordInAppGuardianCall(contactLabel: string): Promise<voi
     await AsyncStorage.setItem(IN_APP_CALLS_KEY, JSON.stringify(next));
     await syncDeviceContext().catch(() => {});
   } catch {
-    // ignore storage errors
+    // ignore
   }
 }
 
 export async function syncDeviceContext(): Promise<void> {
   const session = await getSessionMeta();
-  if (!session || session.kind !== 'ward_device' || !session.ward) return;
+  if (!session || session.role !== 'ward' || !session.wardConfig) return;
 
   const net = await NetInfo.fetch().catch(() => null);
   if (net && !net.isConnected) return;
@@ -85,7 +86,6 @@ export async function syncDeviceContext(): Promise<void> {
     }
   }
 
-  // Merge in-app SafeReturn Guardian call attempts (works on both iOS and Android)
   try {
     const raw = await AsyncStorage.getItem(IN_APP_CALLS_KEY);
     if (raw) {
@@ -103,8 +103,8 @@ export async function syncDeviceContext(): Promise<void> {
       ? AppState.currentState
       : 'unknown';
 
-  await apiClient.uploadDeviceContext({
-    wardId: session.ward.id,
+  const context: DeviceContextSnapshot = {
+    wardId: session.wardConfig.pairingCode,
     platform: Platform.OS === 'ios' || Platform.OS === 'android' ? Platform.OS : 'unknown',
     osVersion: Device.osVersion ?? null,
     deviceModel: Device.modelName || Device.deviceName || null,
@@ -115,6 +115,12 @@ export async function syncDeviceContext(): Promise<void> {
     recentCalls,
     recentApps,
     recordedAt: new Date().toISOString(),
+  };
+
+  await publishEncryptedEvent(session.wardConfig.pairingCode, {
+    kind: 'DEVICE_CONTEXT',
+    context,
+    sentAt: new Date().toISOString(),
   });
 }
 
@@ -146,6 +152,11 @@ async function readNetworkType(): Promise<string | null> {
 }
 
 export async function flushOfflineQueue(): Promise<{ flushed: number; remaining: number }> {
+  const session = await getSessionMeta();
+  if (!session || session.role !== 'ward' || !session.wardConfig) {
+    return { flushed: 0, remaining: await getQueuedCount() };
+  }
+
   const net = await NetInfo.fetch();
   if (!net.isConnected) {
     return { flushed: 0, remaining: await getQueuedCount() };
@@ -155,7 +166,11 @@ export async function flushOfflineQueue(): Promise<{ flushed: number; remaining:
   while (true) {
     const { ids, points } = await peekQueuedPoints(50);
     if (points.length === 0) break;
-    await apiClient.uploadTelemetryBatch(points);
+    await publishEncryptedEvent(session.wardConfig.pairingCode, {
+      kind: 'TELEMETRY_BATCH',
+      points,
+      sentAt: new Date().toISOString(),
+    });
     await removeQueuedPoints(ids);
     totalFlushed += points.length;
     if (points.length < 50) break;
@@ -177,7 +192,7 @@ export async function captureAndEnqueueLocation(
   options: { isDyingWish?: boolean } = {}
 ): Promise<void> {
   const session = await getSessionMeta();
-  if (!session || session.kind !== 'ward_device' || !session.ward) return;
+  if (!session || session.role !== 'ward' || !session.wardConfig) return;
 
   const [{ batteryLevel, isCharging }, health, networkType] = await Promise.all([
     readBatterySnapshot(),
@@ -190,7 +205,7 @@ export async function captureAndEnqueueLocation(
     (batteryLevel !== null && batteryLevel <= 10 && isCharging !== true);
 
   const point: QueuedLocationInput = {
-    wardId: session.ward.id,
+    wardId: session.wardConfig.pairingCode,
     latitude: coords.latitude,
     longitude: coords.longitude,
     accuracyMeters: coords.accuracy ?? null,
@@ -254,19 +269,20 @@ export async function captureInstantPing(
   if (!health.gpsServicesEnabled || !health.foregroundLocation) {
     const session = await getSessionMeta();
     const now = Date.now();
-    if (session?.ward && now - lastGpsAlertSentAt > 10 * 60_000) {
+    if (session?.wardConfig && now - lastGpsAlertSentAt > 10 * 60_000) {
       lastGpsAlertSentAt = now;
       const { batteryLevel } = await readBatterySnapshot();
-      await apiClient
-        .reportTamper({
-          wardId: session.ward.id,
-          type: health.gpsServicesEnabled ? 'PERMISSION_REVOKED' : 'GPS_DISABLED',
-          batteryLevel,
-          details: health.gpsServicesEnabled
-            ? 'Location permission revoked on ward phone.'
-            : 'Device GPS / Location Services turned off on ward phone.',
-        })
-        .catch(() => {});
+      await publishEncryptedEvent(session.wardConfig.pairingCode, {
+        kind: 'TAMPER',
+        tamperType: health.gpsServicesEnabled ? 'PERMISSION_REVOKED' : 'GPS_DISABLED',
+        latitude: null,
+        longitude: null,
+        batteryLevel,
+        details: health.gpsServicesEnabled
+          ? 'Location permission revoked on ward phone.'
+          : 'Device GPS / Location Services turned off on ward phone.',
+        sentAt: new Date().toISOString(),
+      }).catch(() => {});
     }
     return null;
   }
@@ -291,7 +307,29 @@ export async function captureInstantPing(
   return loc;
 }
 
-export async function startWardBackgroundProtection(): Promise<{
+export async function sendWardSos(options: {
+  latitude: number | null;
+  longitude: number | null;
+  batteryLevel: number | null;
+  message: string;
+}): Promise<void> {
+  const session = await getSessionMeta();
+  if (!session || session.role !== 'ward' || !session.wardConfig) {
+    throw new Error('Device is not paired');
+  }
+  await publishEncryptedEvent(session.wardConfig.pairingCode, {
+    kind: 'SOS',
+    latitude: options.latitude,
+    longitude: options.longitude,
+    batteryLevel: options.batteryLevel,
+    message: options.message,
+    sentAt: new Date().toISOString(),
+  });
+}
+
+export async function startWardBackgroundProtection(
+  onConfigSynced?: () => void
+): Promise<{
   started: boolean;
   reason?: string;
 }> {
@@ -314,7 +352,7 @@ export async function startWardBackgroundProtection(): Promise<{
         pausesUpdatesAutomatically: false,
         foregroundService: {
           notificationTitle: 'SafeReturn Protection Active',
-          notificationBody: 'Sharing live safety location with your family guardian.',
+          notificationBody: 'Sharing encrypted live location with your guardian.',
           notificationColor: '#2563EB',
         },
       });
@@ -367,6 +405,27 @@ export async function startWardBackgroundProtection(): Promise<{
     });
   }
 
+  // Listen for CONFIG_SYNC updates pushed by the Guardian
+  const session = await getSessionMeta();
+  if (session?.wardConfig && !configSyncUnsubscribe) {
+    configSyncUnsubscribe = subscribeWardChannel(
+      session.wardConfig.pairingCode,
+      async ({ envelope }) => {
+        if (envelope.kind === 'CONFIG_SYNC') {
+          await updateWardConfig({
+            wardName: envelope.wardName,
+            homeAddress: envelope.homeAddress,
+            homeLatitude: envelope.homeLatitude,
+            homeLongitude: envelope.homeLongitude,
+            guardianName: envelope.guardianName,
+            guardianPhone: envelope.guardianPhone,
+          });
+          onConfigSynced?.();
+        }
+      }
+    );
+  }
+
   await captureInstantPing(false).catch(() => {});
   await syncDeviceContext().catch(() => {});
 
@@ -388,4 +447,6 @@ export async function stopWardBackgroundProtection(): Promise<void> {
   batterySubscription = null;
   netInfoUnsubscribe?.();
   netInfoUnsubscribe = null;
+  configSyncUnsubscribe?.();
+  configSyncUnsubscribe = null;
 }

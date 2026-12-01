@@ -1,20 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, StyleSheet, View } from 'react-native';
+import * as Linking from 'expo-linking';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
-import { GuardianAuthScreen } from './src/screens/GuardianAuthScreen';
 import { GuardianDashboardScreen } from './src/screens/GuardianDashboardScreen';
 import { PermissionsChecklistScreen } from './src/screens/PermissionsChecklistScreen';
 import { WardHomeScreen } from './src/screens/WardHomeScreen';
 import { WardPairScreen } from './src/screens/WardPairScreen';
 import { WelcomeScreen } from './src/screens/WelcomeScreen';
-import { getAuthToken, getSessionMeta } from './src/storage/session';
+import { getSessionMeta, saveSessionMeta } from './src/storage/session';
 import { colors } from './src/theme';
 
 type ScreenState =
   | 'booting'
   | 'welcome'
-  | 'guardian_auth'
   | 'guardian_dashboard'
   | 'ward_pair'
   | 'ward_permissions'
@@ -22,21 +21,44 @@ type ScreenState =
 
 export default function App() {
   const [screen, setScreen] = useState<ScreenState>('booting');
+  const [inviteCode, setInviteCode] = useState<string | null>(null);
 
   useEffect(() => {
+    const handleDeepLink = (url: string | null) => {
+      if (!url) return;
+      const parsed = Linking.parse(url);
+      if (parsed.path === 'pair' && typeof parsed.queryParams?.code === 'string') {
+        setInviteCode(parsed.queryParams.code);
+        setScreen('ward_pair');
+      }
+    };
+
     (async () => {
-      const [token, meta] = await Promise.all([getAuthToken(), getSessionMeta()]);
-      if (!token || !meta) {
+      const initialUrl = await Linking.getInitialURL();
+      const meta = await getSessionMeta();
+      if (initialUrl && initialUrl.includes('pair')) {
+        handleDeepLink(initialUrl);
+        return;
+      }
+      if (!meta) {
         setScreen('welcome');
         return;
       }
-      if (meta.kind === 'user') {
-        setScreen('guardian_dashboard');
-      } else {
-        setScreen('ward_home');
-      }
+      setScreen(meta.role === 'guardian' ? 'guardian_dashboard' : 'ward_home');
     })();
+
+    const sub = Linking.addEventListener('url', (evt) => handleDeepLink(evt.url));
+    return () => sub.remove();
   }, []);
+
+  const enterGuardianMode = async () => {
+    const existing = await getSessionMeta();
+    await saveSessionMeta({
+      role: 'guardian',
+      guardianProfile: existing?.guardianProfile ?? { name: 'Guardian', phone: '' },
+    });
+    setScreen('guardian_dashboard');
+  };
 
   return (
     <SafeAreaProvider>
@@ -49,21 +71,16 @@ export default function App() {
         )}
         {screen === 'welcome' && (
           <WelcomeScreen
-            onSelectGuardian={() => setScreen('guardian_auth')}
+            onSelectGuardian={enterGuardianMode}
             onSelectWard={() => setScreen('ward_pair')}
           />
         )}
-        {screen === 'guardian_auth' && (
-          <GuardianAuthScreen
-            onBack={() => setScreen('welcome')}
-            onAuthenticated={() => setScreen('guardian_dashboard')}
-          />
-        )}
         {screen === 'guardian_dashboard' && (
-          <GuardianDashboardScreen onLogout={() => setScreen('welcome')} />
+          <GuardianDashboardScreen onSwitchRole={() => setScreen('welcome')} />
         )}
         {screen === 'ward_pair' && (
           <WardPairScreen
+            initialCode={inviteCode}
             onBack={() => setScreen('welcome')}
             onPaired={() => setScreen('ward_permissions')}
           />

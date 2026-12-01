@@ -1,15 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import {
-  Button,
-  Card,
-  Icon,
-  InputField,
-  ScreenShell,
-  Separator,
-} from '../components/ui';
-import { DEFAULT_API_URL } from '../config';
-import { getSavedApiUrl, saveApiUrl } from '../storage/session';
+import { UpdateBanner } from '../components/UpdateBanner';
+import { Card, Icon, ScreenShell, Separator } from '../components/ui';
+import { getCurrentAppVersion } from '../services/updater';
 import { colors } from '../theme';
 
 interface Props {
@@ -18,33 +11,18 @@ interface Props {
 }
 
 export function WelcomeScreen({ onSelectGuardian, onSelectWard }: Props) {
-  const [apiUrl, setApiUrl] = useState(DEFAULT_API_URL);
-  const [showServer, setShowServer] = useState(false);
-  const [savedNotice, setSavedNotice] = useState(false);
-
-  useEffect(() => {
-    getSavedApiUrl().then((saved) => {
-      if (saved) setApiUrl(saved);
-    });
-  }, []);
-
-  const handleSaveServer = async () => {
-    await saveApiUrl(apiUrl);
-    setSavedNotice(true);
-    setTimeout(() => {
-      setSavedNotice(false);
-      setShowServer(false);
-    }, 1000);
-  };
-
   return (
     <ScreenShell contentStyle={styles.container}>
+      <UpdateBanner />
+
       <View style={styles.brandBlock}>
         <View style={styles.logoMark}>
           <Icon name="shield" size={22} color="#FFFFFF" />
         </View>
         <Text style={styles.title}>SafeReturn</Text>
-        <Text style={styles.subtitle}>Family safety and live location sharing.</Text>
+        <Text style={styles.subtitle}>
+          Private peer-to-peer family safety. No account required.
+        </Text>
       </View>
 
       <Card style={styles.roleGroup}>
@@ -54,7 +32,7 @@ export function WelcomeScreen({ onSelectGuardian, onSelectWard }: Props) {
           </View>
           <View style={styles.flex}>
             <Text style={styles.rowTitle}>Guardian</Text>
-            <Text style={styles.rowSub}>Monitor family members and Safe Zones</Text>
+            <Text style={styles.rowSub}>Track family members and Safe Zones</Text>
           </View>
           <Icon name="chevron-right" size={18} color={colors.muted} />
         </TouchableOpacity>
@@ -67,40 +45,15 @@ export function WelcomeScreen({ onSelectGuardian, onSelectWard }: Props) {
           </View>
           <View style={styles.flex}>
             <Text style={styles.rowTitle}>Protected device</Text>
-            <Text style={styles.rowSub}>Pair this phone using a 6-digit code</Text>
+            <Text style={styles.rowSub}>Pair this phone using an invite code</Text>
           </View>
           <Icon name="chevron-right" size={18} color={colors.muted} />
         </TouchableOpacity>
       </Card>
 
-      <View style={styles.footer}>
-        <TouchableOpacity
-          onPress={() => setShowServer((v) => !v)}
-          style={styles.serverToggle}
-        >
-          <Text style={styles.serverLink}>
-            {showServer ? 'Hide server settings' : 'Server settings'}
-          </Text>
-        </TouchableOpacity>
-
-        {showServer && (
-          <Card style={styles.serverCard}>
-            <InputField
-              label="API endpoint"
-              value={apiUrl}
-              onChangeText={setApiUrl}
-              autoCapitalize="none"
-              autoCorrect={false}
-              placeholder="http://192.168.1.x:3001"
-            />
-            <Button
-              label={savedNotice ? 'Saved' : 'Save endpoint'}
-              size="sm"
-              onPress={handleSaveServer}
-            />
-          </Card>
-        )}
-      </View>
+      <Text style={styles.versionText}>
+        End-to-end encrypted · v{getCurrentAppVersion()}
+      </Text>
     </ScreenShell>
   );
 }
@@ -133,7 +86,7 @@ const styles = StyleSheet.create({
   },
   subtitle: {
     color: colors.muted,
-    fontSize: 15,
+    fontSize: 14,
     textAlign: 'center',
   },
   roleGroup: {
@@ -165,19 +118,9 @@ const styles = StyleSheet.create({
     fontSize: 13,
     marginTop: 2,
   },
-  footer: {
-    gap: 12,
-    alignItems: 'center',
-  },
-  serverToggle: {
-    paddingVertical: 6,
-  },
-  serverLink: {
+  versionText: {
     color: colors.muted,
-    fontSize: 13,
-    fontWeight: '500',
-  },
-  serverCard: {
-    width: '100%',
+    fontSize: 12,
+    textAlign: 'center',
   },
 });

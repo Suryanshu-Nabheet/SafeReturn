@@ -15,26 +15,20 @@ import {
   compassDirection,
   formatDistance,
   haversineDistanceMeters,
-  type WardProfile,
 } from '@safereturn/shared';
-import { apiClient } from '../api/client';
-import {
-  Button,
-  Card,
-  Icon,
-  PageHeader,
-  ScreenShell,
-} from '../components/ui';
+import { UpdateBanner } from '../components/UpdateBanner';
+import { Button, Card, Icon, PageHeader, ScreenShell } from '../components/ui';
 import { inspectPermissionHealth, type PermissionHealth } from '../services/permissions';
 import {
   captureInstantPing,
   flushOfflineQueue,
   recordInAppGuardianCall,
+  sendWardSos,
   startWardBackgroundProtection,
   stopWardBackgroundProtection,
 } from '../services/tracking';
 import { getQueuedCount } from '../storage/offlineQueue';
-import { clearSession, getSessionMeta } from '../storage/session';
+import { clearSession, getSessionMeta, type LocalWardConfig } from '../storage/session';
 import { colors } from '../theme';
 
 interface Props {
@@ -43,8 +37,7 @@ interface Props {
 }
 
 export function WardHomeScreen({ onOpenPermissions, onUnpaired }: Props) {
-  const [ward, setWard] = useState<WardProfile | null>(null);
-  const [guardian, setGuardian] = useState<{ name: string; phone: string } | null>(null);
+  const [wardConfig, setWardConfig] = useState<LocalWardConfig | null>(null);
   const [health, setHealth] = useState<PermissionHealth | null>(null);
   const [batteryPct, setBatteryPct] = useState<number | null>(null);
   const [queuedCount, setQueuedCount] = useState(0);
@@ -62,8 +55,7 @@ export function WardHomeScreen({ onOpenPermissions, onUnpaired }: Props) {
       getQueuedCount().catch(() => 0),
     ]);
 
-    if (session?.ward) setWard(session.ward);
-    if (session?.guardianContact) setGuardian(session.guardianContact);
+    if (session?.wardConfig) setWardConfig(session.wardConfig);
     setHealth(permHealth);
     setBatteryPct(bLevel >= 0 ? Math.round(bLevel * 100) : null);
     setQueuedCount(qCount);
@@ -71,7 +63,9 @@ export function WardHomeScreen({ onOpenPermissions, onUnpaired }: Props) {
 
   useEffect(() => {
     refreshState();
-    startWardBackgroundProtection().catch(() => {});
+    startWardBackgroundProtection(() => {
+      refreshState();
+    }).catch(() => {});
 
     const interval = setInterval(() => {
       refreshState();
@@ -81,27 +75,46 @@ export function WardHomeScreen({ onOpenPermissions, onUnpaired }: Props) {
   }, [refreshState]);
 
   const handleSendSos = async () => {
-    if (!ward) return;
+    if (!wardConfig) return;
     Vibration.vibrate([0, 250, 120, 250]);
     setSendingSos(true);
+    let lat = currentCoords?.latitude ?? null;
+    let lon = currentCoords?.longitude ?? null;
+
     try {
       const loc = await captureInstantPing(false).catch(() => null);
       if (loc) {
-        setCurrentCoords({ latitude: loc.coords.latitude, longitude: loc.coords.longitude });
+        lat = loc.coords.latitude;
+        lon = loc.coords.longitude;
+        setCurrentCoords({ latitude: lat, longitude: lon });
       }
-      await apiClient.triggerSos({
-        wardId: ward.id,
-        latitude: loc?.coords.latitude ?? currentCoords?.latitude ?? null,
-        longitude: loc?.coords.longitude ?? currentCoords?.longitude ?? null,
+      await sendWardSos({
+        latitude: lat,
+        longitude: lon,
         batteryLevel: batteryPct,
-        message: `${ward.fullName} requested immediate help via SOS.`,
+        message: `${wardConfig.wardName} requested immediate help via SOS.`,
       });
       Alert.alert(
         'SOS sent',
-        `${guardian?.name ?? 'Your guardian'} received your live location.`
+        `${wardConfig.guardianName || 'Your guardian'} received your encrypted live location.`
       );
-    } catch (err) {
-      Alert.alert('SOS failed', err instanceof Error ? err.message : 'Could not send SOS');
+    } catch {
+      // Offline SMS fallback if mobile data is unavailable
+      if (wardConfig.guardianPhone) {
+        const maps = lat !== null && lon !== null ? `https://maps.google.com/?q=${lat},${lon}` : '';
+        const body = encodeURIComponent(
+          `SOS! ${wardConfig.wardName} needs help. ${maps ? `Location: ${maps}` : ''}`
+        );
+        Alert.alert('Offline SOS', 'No internet connection. Send location via SMS instead?', [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Send SMS',
+            onPress: () => Linking.openURL(`sms:${wardConfig.guardianPhone}?body=${body}`),
+          },
+        ]);
+      } else {
+        Alert.alert('SOS failed', 'Check internet connection and try again.');
+      }
     } finally {
       setSendingSos(false);
       refreshState();
@@ -109,13 +122,17 @@ export function WardHomeScreen({ onOpenPermissions, onUnpaired }: Props) {
   };
 
   const handleTakeMeHome = async () => {
-    if (!ward || ward.homeLatitude === null || ward.homeLongitude === null) {
+    if (
+      !wardConfig ||
+      wardConfig.homeLatitude === null ||
+      wardConfig.homeLongitude === null
+    ) {
       Alert.alert('Home not set', 'Ask your guardian to set your home location.');
       return;
     }
 
-    const lat = ward.homeLatitude;
-    const lon = ward.homeLongitude;
+    const lat = wardConfig.homeLatitude;
+    const lon = wardConfig.homeLongitude;
     const url =
       Platform.OS === 'ios'
         ? `http://maps.apple.com/?daddr=${lat},${lon}&dirflg=w`
@@ -125,12 +142,12 @@ export function WardHomeScreen({ onOpenPermissions, onUnpaired }: Props) {
   };
 
   const handleCallGuardian = async () => {
-    const phone = guardian?.phone || ward?.emergencyContactPhone;
+    const phone = wardConfig?.guardianPhone;
     if (!phone) {
-      Alert.alert('Phone missing', 'Ask your guardian to add their phone number.');
+      Alert.alert('Phone missing', 'Ask your guardian to add their phone number in SafeReturn.');
       return;
     }
-    await recordInAppGuardianCall(guardian?.name ?? 'Guardian');
+    await recordInAppGuardianCall(wardConfig?.guardianName ?? 'Guardian');
     await Linking.openURL(`tel:${phone}`);
   };
 
@@ -165,23 +182,23 @@ export function WardHomeScreen({ onOpenPermissions, onUnpaired }: Props) {
   };
 
   const homeGuidance =
-    ward?.homeLatitude !== null &&
-    ward?.homeLatitude !== undefined &&
-    ward?.homeLongitude !== null &&
-    ward?.homeLongitude !== undefined &&
+    wardConfig?.homeLatitude !== null &&
+    wardConfig?.homeLatitude !== undefined &&
+    wardConfig?.homeLongitude !== null &&
+    wardConfig?.homeLongitude !== undefined &&
     currentCoords
       ? (() => {
           const dist = haversineDistanceMeters(
             currentCoords.latitude,
             currentCoords.longitude,
-            ward.homeLatitude!,
-            ward.homeLongitude!
+            wardConfig.homeLatitude!,
+            wardConfig.homeLongitude!
           );
           const brg = bearingDegrees(
             currentCoords.latitude,
             currentCoords.longitude,
-            ward.homeLatitude!,
-            ward.homeLongitude!
+            wardConfig.homeLatitude!,
+            wardConfig.homeLongitude!
           );
           return `${formatDistance(dist)} ${compassDirection(brg)}`;
         })()
@@ -192,17 +209,21 @@ export function WardHomeScreen({ onOpenPermissions, onUnpaired }: Props) {
   return (
     <View style={styles.root}>
       <PageHeader
-        title={ward?.fullName ?? 'Protected device'}
+        title={wardConfig?.wardName ?? 'Protected device'}
         subtitle={
           syncNote ??
-          `${gpsHealthy ? 'Location active' : 'Location needed'}${batteryPct !== null ? ` · ${batteryPct}% battery` : ''}${queuedCount > 0 ? ` · ${queuedCount} queued` : ''}`
+          `${gpsHealthy ? 'Encrypted sync active' : 'Location needed'}${batteryPct !== null ? ` · ${batteryPct}% battery` : ''}${queuedCount > 0 ? ` · ${queuedCount} queued` : ''}`
         }
         right={
-          <View style={[styles.dot, { backgroundColor: gpsHealthy ? colors.success : colors.warning }]} />
+          <View
+            style={[styles.dot, { backgroundColor: gpsHealthy ? colors.success : colors.warning }]}
+          />
         }
       />
 
       <ScreenShell contentStyle={styles.content}>
+        <UpdateBanner />
+
         {!gpsHealthy && (
           <Card style={styles.warnCard}>
             <Text style={styles.warnTitle}>Location access required</Text>
@@ -225,7 +246,7 @@ export function WardHomeScreen({ onOpenPermissions, onUnpaired }: Props) {
           <View style={styles.flex}>
             <Text style={styles.sosTitle}>{sendingSos ? 'Sending SOS...' : 'Send SOS'}</Text>
             <Text style={styles.sosSub}>
-              Share your live location with {guardian?.name ?? 'your guardian'}
+              Share your live location with {wardConfig?.guardianName ?? 'your guardian'}
             </Text>
           </View>
         </TouchableOpacity>
@@ -235,7 +256,7 @@ export function WardHomeScreen({ onOpenPermissions, onUnpaired }: Props) {
           <View style={styles.flex}>
             <Text style={styles.homeTitle}>Directions home</Text>
             <Text style={styles.homeSub}>
-              {homeGuidance ?? ward?.homeAddress ?? 'Open walking route'}
+              {homeGuidance ?? wardConfig?.homeAddress ?? 'Open walking route'}
             </Text>
           </View>
           <Icon name="chevron-right" size={20} color="#DBEAFE" />
@@ -244,8 +265,8 @@ export function WardHomeScreen({ onOpenPermissions, onUnpaired }: Props) {
         <TouchableOpacity style={styles.callBtn} onPress={handleCallGuardian} activeOpacity={0.85}>
           <Icon name="phone" size={21} color={colors.primary} />
           <View style={styles.flex}>
-            <Text style={styles.callTitle}>Call {guardian?.name ?? 'guardian'}</Text>
-            <Text style={styles.callSub}>{guardian?.phone ?? 'Tap to call'}</Text>
+            <Text style={styles.callTitle}>Call {wardConfig?.guardianName ?? 'guardian'}</Text>
+            <Text style={styles.callSub}>{wardConfig?.guardianPhone || 'Tap to call'}</Text>
           </View>
           <Icon name="chevron-right" size={20} color={colors.muted} />
         </TouchableOpacity>

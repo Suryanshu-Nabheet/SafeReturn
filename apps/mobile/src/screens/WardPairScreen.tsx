@@ -1,59 +1,100 @@
-import React, { useState } from 'react';
-import { StyleSheet, Text, TextInput, View } from 'react-native';
+import React, { useEffect, useState } from 'react';
+import { Platform, StyleSheet, Text, TextInput, View } from 'react-native';
 import * as Device from 'expo-device';
-import { apiClient } from '../api/client';
 import {
   Button,
   Card,
   ErrorNotice,
+  InputField,
   PageHeader,
   ScreenShell,
 } from '../components/ui';
 import {
-  getOrCreatePersistentDeviceId,
-  saveAuthToken,
-  saveSessionMeta,
-} from '../storage/session';
+  formatPairingCode,
+  normalizePairingCode,
+  pollChannelHistory,
+  publishEncryptedEvent,
+} from '../services/relay';
+import { getOrCreatePersistentDeviceId, saveSessionMeta } from '../storage/session';
 import { colors } from '../theme';
 
 interface Props {
+  initialCode?: string | null;
   onBack: () => void;
   onPaired: () => void;
 }
 
-export function WardPairScreen({ onBack, onPaired }: Props) {
-  const [pairingCode, setPairingCode] = useState('');
+export function WardPairScreen({ initialCode, onBack, onPaired }: Props) {
+  const [pairingCode, setPairingCode] = useState(initialCode ?? '');
+  const [wardName, setWardName] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (initialCode) {
+      setPairingCode(formatPairingCode(initialCode));
+    }
+  }, [initialCode]);
+
   const handlePair = async () => {
     setError(null);
-    const cleaned = pairingCode.replace(/\D/g, '');
-    if (cleaned.length !== 6) {
-      setError('Enter the 6-digit code from your guardian’s device.');
+    const clean = normalizePairingCode(pairingCode);
+    if (clean.length !== 12) {
+      setError('Enter the 12-character invite code from your guardian’s phone.');
       return;
     }
 
+    const formatted = formatPairingCode(clean);
     setLoading(true);
     try {
       const deviceId = await getOrCreatePersistentDeviceId();
       const deviceModel = Device.modelName || Device.deviceName || 'Smartphone';
-      const res = await apiClient.pairDevice({
-        pairingCode: cleaned,
+      const platform =
+        Platform.OS === 'ios' || Platform.OS === 'android' ? Platform.OS : 'unknown';
+
+      // Check if Guardian already published CONFIG_SYNC on this encrypted channel
+      const history = await pollChannelHistory(formatted, '12h').catch(() => []);
+      const latestConfig = [...history]
+        .reverse()
+        .find((d) => d.envelope.kind === 'CONFIG_SYNC')?.envelope;
+
+      const resolvedName =
+        wardName.trim() ||
+        (latestConfig?.kind === 'CONFIG_SYNC' ? latestConfig.wardName : 'Protected Member');
+
+      await publishEncryptedEvent(formatted, {
+        kind: 'PAIR_ACK',
+        wardName: resolvedName,
         deviceId,
         deviceModel,
+        platform,
+        sentAt: new Date().toISOString(),
       });
 
-      await saveAuthToken(res.token);
       await saveSessionMeta({
-        kind: 'ward_device',
         role: 'ward',
-        ward: res.ward,
-        guardianContact: res.guardian,
+        wardConfig: {
+          pairingCode: formatted,
+          wardName: resolvedName,
+          homeAddress:
+            latestConfig?.kind === 'CONFIG_SYNC' ? latestConfig.homeAddress : null,
+          homeLatitude:
+            latestConfig?.kind === 'CONFIG_SYNC' ? latestConfig.homeLatitude : null,
+          homeLongitude:
+            latestConfig?.kind === 'CONFIG_SYNC' ? latestConfig.homeLongitude : null,
+          guardianName:
+            latestConfig?.kind === 'CONFIG_SYNC' ? latestConfig.guardianName : 'Guardian',
+          guardianPhone:
+            latestConfig?.kind === 'CONFIG_SYNC' ? latestConfig.guardianPhone : '',
+        },
       });
       onPaired();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Pairing failed');
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not reach encrypted relay. Check internet connection.'
+      );
     } finally {
       setLoading(false);
     }
@@ -66,29 +107,41 @@ export function WardPairScreen({ onBack, onPaired }: Props) {
       <ScreenShell>
         <Card>
           <View style={styles.headingBlock}>
-            <Text style={styles.title}>Enter 6-digit code</Text>
+            <Text style={styles.title}>Enter invite code</Text>
             <Text style={styles.subtitle}>
-              Find this code under Add Ward on your guardian’s phone.
+              Ask your guardian to add you and share the 12-character code.
             </Text>
           </View>
 
           <TextInput
             style={styles.codeInput}
             value={pairingCode}
-            onChangeText={(txt) => setPairingCode(txt.replace(/\D/g, ''))}
-            keyboardType="number-pad"
-            maxLength={6}
-            placeholder="000000"
+            onChangeText={(txt) => {
+              const raw = normalizePairingCode(txt).slice(0, 12);
+              const grouped = raw.match(/.{1,4}/g)?.join('-') ?? raw;
+              setPairingCode(grouped);
+            }}
+            autoCapitalize="characters"
+            autoCorrect={false}
+            maxLength={14}
+            placeholder="ABCD-EFGH-JKLM"
             placeholderTextColor="#CBD5E1"
+          />
+
+          <InputField
+            label="Your name (optional)"
+            value={wardName}
+            onChangeText={setWardName}
+            placeholder="Auto-filled from guardian if blank"
           />
 
           {error && <ErrorNotice message={error} />}
 
-          <Button label="Continue" size="lg" loading={loading} onPress={handlePair} />
+          <Button label="Pair & continue" size="lg" loading={loading} onPress={handlePair} />
         </Card>
 
         <Text style={styles.note}>
-          Once paired, your location and battery status are shared with your guardian.
+          Paired directly device-to-device with end-to-end encryption. No account or server login.
         </Text>
       </ScreenShell>
     </View>
@@ -117,10 +170,11 @@ const styles = StyleSheet.create({
     color: colors.text,
     borderRadius: 10,
     paddingVertical: 14,
+    paddingHorizontal: 10,
     textAlign: 'center',
-    fontSize: 30,
+    fontSize: 20,
     fontWeight: '700',
-    letterSpacing: 10,
+    letterSpacing: 2,
     borderWidth: 1,
     borderColor: colors.border,
   },
