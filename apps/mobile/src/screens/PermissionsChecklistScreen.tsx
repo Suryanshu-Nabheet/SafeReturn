@@ -12,10 +12,13 @@ import {
 import {
   getOsLockGuidance,
   inspectPermissionHealth,
+  openAndroidBatterySettings,
+  openAndroidUsageAccessSettings,
   openDeviceAppSettings,
   requestFullSafetyPermissions,
   type PermissionHealth,
 } from '../services/permissions';
+import { Platform } from 'react-native';
 import { colors } from '../theme';
 
 interface Props {
@@ -71,6 +74,27 @@ export function PermissionsChecklistScreen({ onDone, onBack }: Props) {
             <Button label="Continue" variant="secondary" onPress={onDone} />
           </View>
         </View>
+
+        {Platform.OS === 'android' && (
+          <View style={styles.rowBtns}>
+            <View style={styles.flex}>
+              <Button
+                label="Battery optimization"
+                variant="outline"
+                size="sm"
+                onPress={openAndroidBatterySettings}
+              />
+            </View>
+            <View style={styles.flex}>
+              <Button
+                label="App usage access"
+                variant="outline"
+                size="sm"
+                onPress={openAndroidUsageAccessSettings}
+              />
+            </View>
+          </View>
+        )}
 
         <TouchableOpacity onPress={() => setShowGuide((v) => !v)} style={styles.guideToggle}>
           <Text style={styles.guideLink}>

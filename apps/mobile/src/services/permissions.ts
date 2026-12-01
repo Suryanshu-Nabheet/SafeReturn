@@ -50,6 +50,30 @@ export async function openDeviceAppSettings(): Promise<void> {
   await Linking.openSettings();
 }
 
+export async function openAndroidUsageAccessSettings(): Promise<void> {
+  if (Platform.OS === 'android') {
+    try {
+      await Linking.sendIntent('android.settings.USAGE_ACCESS_SETTINGS');
+      return;
+    } catch {
+      // Fallback to standard app settings if OEM blocks direct intent
+    }
+  }
+  await Linking.openSettings();
+}
+
+export async function openAndroidBatterySettings(): Promise<void> {
+  if (Platform.OS === 'android') {
+    try {
+      await Linking.sendIntent('android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS');
+      return;
+    } catch {
+      // Fallback
+    }
+  }
+  await Linking.openSettings();
+}
+
 export function getOsLockGuidance(): { title: string; steps: string[] } {
   if (Platform.OS === 'ios') {
     return {

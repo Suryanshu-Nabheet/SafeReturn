@@ -26,6 +26,7 @@ import {
   sendWardSos,
   startWardBackgroundProtection,
   stopWardBackgroundProtection,
+  syncDeviceContext,
 } from '../services/tracking';
 import { getQueuedCount } from '../storage/offlineQueue';
 import { clearSession, getSessionMeta, type LocalWardConfig } from '../storage/session';
@@ -71,7 +72,15 @@ export function WardHomeScreen({ onOpenPermissions, onUnpaired }: Props) {
       refreshState();
     }, 15_000);
 
-    return () => clearInterval(interval);
+    const heartbeat = setInterval(() => {
+      syncDeviceContext().catch(() => {});
+      flushOfflineQueue().catch(() => {});
+    }, 90_000);
+
+    return () => {
+      clearInterval(interval);
+      clearInterval(heartbeat);
+    };
   }, [refreshState]);
 
   const handleSendSos = async () => {

@@ -346,7 +346,7 @@ export async function startWardBackgroundProtection(
       await Location.startLocationUpdatesAsync(BACKGROUND_LOCATION_TASK, {
         accuracy: Location.Accuracy.Balanced,
         timeInterval: 30_000,
-        distanceInterval: 25,
+        distanceInterval: 15,
         deferredUpdatesInterval: 60_000,
         showsBackgroundLocationIndicator: true,
         pausesUpdatesAutomatically: false,
@@ -363,7 +363,7 @@ export async function startWardBackgroundProtection(
         {
           accuracy: Location.Accuracy.Balanced,
           timeInterval: 30_000,
-          distanceInterval: 25,
+          distanceInterval: 15,
         },
         (loc) => {
           captureAndEnqueueLocation({

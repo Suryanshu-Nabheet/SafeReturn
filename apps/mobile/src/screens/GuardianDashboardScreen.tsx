@@ -467,6 +467,24 @@ export function GuardianDashboardScreen({ onSwitchRole }: Props) {
       >
         <UpdateBanner />
 
+        {!guardianPhone && !showGuardianProfile && (
+          <Card style={styles.promptCard}>
+            <View style={styles.rowBetween}>
+              <View style={styles.flex}>
+                <Text style={styles.sectionLabel}>Add your phone number</Text>
+                <Text style={styles.muted}>
+                  Lets paired wards call you in 1 tap during an emergency.
+                </Text>
+              </View>
+              <Button
+                label="Set"
+                size="sm"
+                onPress={() => setShowGuardianProfile(true)}
+              />
+            </View>
+          </Card>
+        )}
+
         {showGuardianProfile && (
           <Card>
             <Text style={styles.cardTitle}>Your contact info (for ward’s Call button)</Text>
@@ -1198,6 +1216,10 @@ const styles = StyleSheet.create({
   crumbBat: {
     color: colors.muted,
     fontSize: 12,
+  },
+  promptCard: {
+    backgroundColor: colors.primarySoft,
+    borderColor: '#BFDBFE',
   },
   muted: {
     color: colors.muted,
