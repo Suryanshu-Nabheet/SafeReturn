@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.expo/
+.expo-shared/
+.DS_Store
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+apps/mobile/android/
+apps/mobile/ios/
+*.apk
+*.aab
+*.jks
+*.keystore
+coverage/

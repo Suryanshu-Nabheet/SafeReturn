@@ -1,0 +1,16 @@
+{
+  "name": "safereturn-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev:api": "pnpm --filter @safereturn/api dev",
+    "dev:mobile": "pnpm --filter @safereturn/mobile start",
+    "dev:mobile:tunnel": "pnpm --filter @safereturn/mobile start:tunnel",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test:api": "pnpm --filter @safereturn/api test"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

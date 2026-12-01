@@ -1,0 +1,10 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+
+allowBuilds:
+  '@expo/ngrok': true
+  esbuild: true
+
+onlyBuiltDependencies:
+  - esbuild

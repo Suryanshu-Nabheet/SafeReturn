@@ -1,0 +1,82 @@
+name: SafeReturn CI & Android APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Typecheck, Build & API Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install pnpm
+        run: npm install -g pnpm@12.14.0
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --allow-build=esbuild --allow-build=@expo/ngrok
+
+      - name: Build shared package
+        run: pnpm --filter @safereturn/shared build
+
+      - name: Typecheck monorepo
+        run: pnpm typecheck
+
+      - name: Build packages
+        run: pnpm build
+
+      - name: Run API integration tests
+        run: pnpm test:api
+
+  build-android-apk:
+    name: Build Android APK
+    needs: verify
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install pnpm
+        run: npm install -g pnpm@12.14.0
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --allow-build=esbuild --allow-build=@expo/ngrok
+
+      - name: Build shared package
+        run: pnpm --filter @safereturn/shared build
+
+      - name: Prebuild Android native project
+        working-directory: apps/mobile
+        run: npx expo prebuild --platform android --clean --no-install
+
+      - name: Build release APK
+        working-directory: apps/mobile/android
+        env:
+          EXPO_PUBLIC_API_URL: ${{ vars.EXPO_PUBLIC_API_URL || 'http://10.0.2.2:3001' }}
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: safereturn-android-apk
+          path: apps/mobile/android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 30
