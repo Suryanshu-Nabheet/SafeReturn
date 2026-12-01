@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {
   withAndroidManifest,
+  withAppBuildGradle,
   withDangerousMod,
   withMainApplication,
 } = require('expo/config-plugins');
@@ -226,6 +227,22 @@ module.exports = function withDeviceContext(config) {
         'PackageList(this).packages.apply {\n              add(SafeReturnDeviceContextPackage())'
       );
       mod.modResults.contents = contents;
+    }
+    return mod;
+  });
+
+  config = withAppBuildGradle(config, (mod) => {
+    let gradle = mod.modResults.contents;
+    if (!gradle.includes('release.keystore')) {
+      gradle = gradle.replace(
+        'signingConfigs {',
+        `signingConfigs {\n        release {\n            if (file('release.keystore').exists()) {\n                storeFile file('release.keystore')\n                storePassword System.getenv('ANDROID_KEYSTORE_PASS')\n                keyAlias System.getenv('ANDROID_KEY_ALIAS')\n                keyPassword System.getenv('ANDROID_KEY_PASS')\n            }\n        }`
+      );
+      gradle = gradle.replace(
+        /release\s*\{\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*signingConfig signingConfigs\.debug/,
+        `release {\n            signingConfig file('release.keystore').exists() ? signingConfigs.release : signingConfigs.debug`
+      );
+      mod.modResults.contents = gradle;
     }
     return mod;
   });
