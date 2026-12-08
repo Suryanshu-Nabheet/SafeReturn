@@ -2,6 +2,8 @@
 
 Cross-platform **React Native (Expo SDK 58)** + **TypeScript** app designed for individual families to protect elderly parents and young children — with **zero developer server, zero database, and zero account login**.
 
+**About `apps/api`:** This repository also contains an optional, self-hosted Fastify backend in `apps/api`. The current mobile app does not use it — pairing and telemetry go directly between phones over the ntfy relay below. The backend is kept for anyone who prefers to run their own server.
+
 ---
 
 ## How It Works (Zero-Server, End-to-End Encrypted)
@@ -10,7 +12,7 @@ Cross-platform **React Native (Expo SDK 58)** + **TypeScript** app designed for 
 2. **Direct Device-to-Device Pairing:**
    - The Guardian creates a family member locally and gets a unique 12-character invite code (`ABCD-EFGH-JKLM`) or 1-tap `safereturn://pair?code=...` share link.
    - Both phones derive a private topic and 256-bit `tweetnacl` (`XSalsa20-Poly1305`) encryption key locally via SHA-256 (`expo-crypto`).
-   - Encrypted telemetry (live GPS, Speed, Battery Dying Wish, Safe Zone checks, SOS, Phone Context) travels over the stateless `ntfy.sh` HTTPS/WebSocket relay—neither the relay nor the developer can read user data or locations.
+   - Encrypted telemetry (live GPS, Speed, Battery Dying Wish, Safe Zone checks, SOS, Phone Context) travels over the stateless `ntfy.sh` HTTPS/WebSocket relay. The relay cannot read the encrypted payloads, but it can still see metadata such as topic names, timing, and IP addresses.
 3. **In-App Auto-Update Notifier:**
    - Every installed app automatically checks GitHub Releases (`releases/latest`) and displays an **Update available** banner when a new version is published, letting users download and install the new `.apk` in one tap.
 
@@ -39,6 +41,8 @@ Cross-platform **React Native (Expo SDK 58)** + **TypeScript** app designed for 
 
 ## Local Development
 
+Requirements: Node.js 22 or newer and pnpm.
+
 ```bash
 pnpm install --allow-build=esbuild --allow-build=@expo/ngrok
 pnpm --filter @safereturn/shared build
@@ -46,4 +50,4 @@ pnpm typecheck
 pnpm dev:mobile:tunnel
 ```
 
-*(The optional reference backend in `apps/api` remains in the repository for anyone who prefers self-hosting their own Fastify server.)*
+`pnpm dev:mobile:tunnel` starts Expo with an ngrok tunnel, so you can test on a physical phone.

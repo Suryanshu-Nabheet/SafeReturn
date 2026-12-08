@@ -1,7 +1,8 @@
 {
   "name": "safereturn-monorepo",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "private": true,
+  "license": "MIT",
   "scripts": {
     "dev:api": "pnpm --filter @safereturn/api dev",
     "dev:mobile": "pnpm --filter @safereturn/mobile start",
