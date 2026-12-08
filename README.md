@@ -1,4 +1,4 @@
-# SafeReturn — Private Peer-to-Peer Family & Elder Safety App
+# SafeReturn
 
 Cross-platform **React Native (Expo SDK 58)** + **TypeScript** app designed for individual families to protect elderly parents and young children — with **zero developer server, zero database, and zero account login**.
 
